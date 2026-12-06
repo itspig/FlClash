@@ -92,6 +92,7 @@ jobs:
             printf '%s\n' "$latest"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+          echo "released tags: ${latest:-<none>}"
 
       - name: Resolve the upstream and target versions
         id: target
@@ -99,33 +100,38 @@ jobs:
           head=$(gh api "repos/$FORK/commits/$BRANCH" --jq .sha)
           pubspec=$(gh api "repos/$FORK/contents/pubspec.yaml?ref=$BRANCH" --jq .content | base64 -d)
           base=$(sed -n 's/^version: \([0-9]*\.[0-9]*\.[0-9]*\)+.*/\1/p' <<< "$pubspec")
+          theirs=$(sed -n 's/^version: [0-9.]*+\([0-9]*\)$/\1/p' <<< "$pubspec")
           test -n "$base" || { echo "::error::no version in pubspec.yaml"; exit 1; }
-          # A release counts only when it carries this base's suffix, either the
-          # stable one (v0.9.6) or ours (v0.9.6-mihomo.N).
-          has_release=$(awk -v base="$base" -v suf="$TAG_SUFFIX" \
-            '$0 == "v" base || $0 ~ ("^v?" base "-" suf "\\.[0-9]+")' <<< "$latest")
+
+          # Versions of our own releases for this base, in the order they go
+          # out: our "Mihomo" tag, and the same base built from another source.
+          ours=$(printf '%s\n' "$latest" \
+            | sed -n "s/^v${base}-${TAG_SUFFIX}\.\([0-9]\{1,\}\)$/\1/p" | sort -n | tail -1)
+          others=$(printf '%s\n' "$latest" | grep -cx "v${base}" || true)
+          echo "base=$base upstream+$theirs ours=${ours:-none} other_releases=$others"
+
           tag=""
-          if [ "$MODE" = "never" ]; then
-            tag=""
-          elif [ "$MODE" = "always" ]; then
-            tag="v${base}-${TAG_SUFFIX}.1"
-          elif [ -z "$has_release" ]; then
-            tag="v${base}-${TAG_SUFFIX}.1"
-          else
-            # Rebuild only when upstream rebuilt the same base, i.e. its
-            # pubspec's +N moved past what our release was built from.
-            ours=$(printf '%s\n' "$has_release" | sort -V | tail -1)
-            built=$(gh api "repos/$FORK/releases/tags/$ours" --jq '.body' \
-              | sed -n 's/.*pubspec `\([0-9]\{6\}\)`.*/\1/p')
-            theirs=$(printf '%s\n' "$pubspec" | sed -n 's/^version: [0-9.]*+\([0-9]*\)$/\1/p')
-            if [ -n "$built" ] && [ -n "$theirs" ] && [ "$theirs" -gt "$built" ]; then
-              tag="v${base}-${TAG_SUFFIX}.1"
-            fi
-          fi
+          case "$MODE" in
+            never) echo "merge only, no release" ;;
+            always) tag="v${base}-${TAG_SUFFIX}.1" ;;
+            *)
+              if [ -z "$ours" ]; then
+                tag="v${base}-${TAG_SUFFIX}.1"
+              elif [ "$others" -eq 0 ]; then
+                # We are the only source for this base: rebuild at most once
+                # per upstream pubspec, so a re-run or a +N bump re-releases.
+                built=$(gh api "repos/$FORK/releases/tags/v${base}-${TAG_SUFFIX}.${ours}" \
+                  --jq '.body' | sed -n 's/.*(version \([0-9]\{6,\}\)).*/\1/p')
+                echo "release ${ours} was built from ${built:-unknown}, upstream is $theirs"
+                if [ -n "$built" ] && [ -n "$theirs" ] && [ "$theirs" -gt "$built" ]; then
+                  tag="v${base}-${TAG_SUFFIX}.$((ours + 1))"
+                fi
+              fi
+              ;;
+          esac
           if [ -n "$tag" ]; then
-            # Same base released before (or rebuilt upstream): take the next N.
-            n=$(printf '%s\n' "$latest" | sed -n "s/^v${base}-${TAG_SUFFIX}\.\([0-9]\{1,\}\)$/\1/p" | sort -n | tail -1)
-            n=${n:-0}
+            # Never reuse an N, wherever the tag came from.
+            n=0
             while gh api "repos/$FORK/git/ref/tags/v${base}-${TAG_SUFFIX}.$((n+1))" >/dev/null 2>&1; do
               n=$((n+1))
             done
@@ -136,7 +142,7 @@ jobs:
             echo "base=$base"
             echo "tag=$tag"
           } >> "$GITHUB_OUTPUT"
-          echo "upstream base $base, current release ${current:-none}, target ${tag:-none}"
+          echo "upstream base $base, current ${current:-none}, target ${tag:-none}"
 
       - name: Create the release tag
         if: steps.target.outputs.tag != '' && env.MODE != 'never'

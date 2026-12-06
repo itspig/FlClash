@@ -160,7 +160,10 @@ jobs:
         run: |
           # Sync Upstream reads these back to tell a rebuild from a re-release.
           pubspec=$(sed -n 's/^version: //p' pubspec.yaml)
-          sed -i -e "s|@PUBSPEC@|$pubspec|" -e "s|@SOURCE_SHA@|${GITHUB_SHA:0:12}|" \
+          sed -i \
+            -e "s|@PUBSPEC@|$pubspec|" \
+            -e "s|@PUBSPEC_BUILD@|${pubspec#*+}|" \
+            -e "s|@SOURCE_SHA@|${GITHUB_SHA:0:12}|" \
             .github/release_body.md
 
       - name: Release
