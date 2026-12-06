@@ -103,11 +103,20 @@ jobs:
           theirs=$(sed -n 's/^version: [0-9.]*+\([0-9]*\)$/\1/p' <<< "$pubspec")
           test -n "$base" || { echo "::error::no version in pubspec.yaml"; exit 1; }
 
-          # Versions of our own releases for this base, in the order they go
-          # out: our "Mihomo" tag, and the same base built from another source.
-          ours=$(printf '%s\n' "$latest" \
-            | sed -n "s/^v${base}-${TAG_SUFFIX}\.\([0-9]\{1,\}\)$/\1/p" | sort -n | tail -1)
-          others=$(printf '%s\n' "$latest" | grep -cx "v${base}" || true)
+          # Our releases for this base, by their N, and whether the base was
+          # also released without our suffix.
+          ours=""
+          others=0
+          while IFS= read -r tag; do
+            case "$tag" in
+              "v${base}-${TAG_SUFFIX}."*)
+                n=${tag##*.}
+                case "$n" in *[!0-9]*|'') continue ;; esac
+                [ -n "$ours" ] && [ "$ours" -ge "$n" ] || ours=$n
+                ;;
+              "v$base") others=$((others + 1)) ;;
+            esac
+          done <<< "$latest"
           echo "base=$base upstream+$theirs ours=${ours:-none} other_releases=$others"
 
           tag=""
@@ -118,11 +127,12 @@ jobs:
               if [ -z "$ours" ]; then
                 tag="v${base}-${TAG_SUFFIX}.1"
               elif [ "$others" -eq 0 ]; then
-                # We are the only source for this base: rebuild at most once
-                # per upstream pubspec, so a re-run or a +N bump re-releases.
+                # We are the only source for this base. A release records the
+                # upstream pubspec it was built from; rebuild when upstream
+                # bumped +N past it.
                 built=$(gh api "repos/$FORK/releases/tags/v${base}-${TAG_SUFFIX}.${ours}" \
-                  --jq '.body' | sed -n 's/.*(version \([0-9]\{6,\}\)).*/\1/p')
-                echo "release ${ours} was built from ${built:-unknown}, upstream is $theirs"
+                  --jq '.body' | sed -n 's/.*upstream-version: [0-9.]*+\([0-9]*\).*/\1/p')
+                echo "release ${ours} built from ${built:-unknown}, upstream is $theirs"
                 if [ -n "$built" ] && [ -n "$theirs" ] && [ "$theirs" -gt "$built" ]; then
                   tag="v${base}-${TAG_SUFFIX}.$((ours + 1))"
                 fi
