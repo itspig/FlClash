@@ -185,11 +185,19 @@ jobs:
           gh api -X POST "repos/$FORK/git/refs" \
             -f ref="refs/tags/$TAG" -f sha="$HEAD_SHA" >/dev/null
           echo "tagged $TAG at $HEAD_SHA"
-          # release-android reads the tag from its inputs; a tag push alone
-          # names no input, so dispatch it explicitly with the same tag.
-          gh workflow run release-android.yaml -R "$FORK" --ref "$TAG" \
-            -f tag="$TAG" 2>/dev/null \
-            || echo "::notice::Could not dispatch release-android; its push trigger will pick the tag up."
+          # The built-in token's pushes start no workflows, so dispatch the
+          # release explicitly, waiting for the ref to become visible.
+          wf=$(gh api "repos/$FORK/actions/workflows" \
+            --jq '.workflows[] | select(.name == "Release Android") | .id')
+          for attempt in 1 2 3 4 5; do
+            if gh api -X POST "repos/$FORK/actions/workflows/$wf/dispatches" \
+              -f ref="$TAG" -F "inputs[tag]=$TAG" >/dev/null 2>&1; then
+              echo "dispatched release-android for $TAG"
+              break
+            fi
+            echo "dispatch attempt $attempt failed, retrying"
+            sleep 10
+          done
 
       - name: Summary
         run: |
