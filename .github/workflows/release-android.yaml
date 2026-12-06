@@ -35,6 +35,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           submodules: recursive
 
@@ -154,6 +155,14 @@ jobs:
           path: out/
           overwrite: true
 
+      - name: Stamp the build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          # Sync Upstream reads these back to tell a rebuild from a re-release.
+          pubspec=$(sed -n 's/^version: //p' pubspec.yaml)
+          sed -i -e "s|@PUBSPEC@|$pubspec|" -e "s|@SOURCE_SHA@|${GITHUB_SHA:0:12}|" \
+            .github/release_body.md
+
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -161,16 +170,6 @@ jobs:
           files: out/*
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: 'Mihomo ${{ inputs.tag || github.ref_name }}'
-          body: |
-            Android build with `applicationId = me.pi9.mihomo`.
-
-            Derived from FlClash ${{ inputs.tag || github.ref_name }} (GPL-3.0).
-            Signed with a personal keystore, so it neither upgrades nor conflicts
-            with the upstream `com.follow.clash` package.
-
-            | file | ABI |
-            | --- | --- |
-            | `mihomo-...-arm64.apk` | arm64-v8a (most phones) |
-            | `mihomo-...-armv7.apk` | armeabi-v7a |
+          body_path: .github/release_body.md
           prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           make_latest: ${{ !contains(inputs.tag || github.ref_name, '-') }}

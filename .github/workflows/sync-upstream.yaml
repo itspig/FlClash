@@ -1,0 +1,200 @@
+name: Sync upstream
+
+# Keeps this fork's main in step with concord-net/FlClash, and releases a new
+# Mihomo build whenever upstream's pubspec version outruns ours.
+#
+# The applicationId patch must survive every sync: upstream has never touched
+# applicationId, so a merge that brings upstream's blob back is a conflict,
+# and this workflow stops instead of silently shipping com.follow.clash.
+
+on:
+  schedule:
+    - cron: '17 3,15 * * *'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'auto: release only a newer upstream version; always: release regardless; never: merge only'
+        type: choice
+        options: [auto, always, never]
+        default: auto
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream and release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+      UPSTREAM: concord-net/FlClash
+      FORK: ${{ github.repository }}
+      TAG_SUFFIX: mihomo
+      APP_ID: me.pi9.mihomo
+      MODE: ${{ inputs.release || 'auto' }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+      STRINGS: android/common/src/main/res/values/strings.xml
+      CONSTANTS: lib/common/constant.dart
+    steps:
+      - name: Preflight
+        run: |
+          case "$SYNC_TOKEN" in
+            "") echo "::notice::No SYNC_TOKEN secret; using the built-in token, whose pushed commits will not trigger workflows." ;;
+          esac
+          test -n "$MODE" || MODE=auto
+
+      - name: Merge upstream into the fork
+        id: merge
+        run: |
+          for attempt in 1 2 3; do
+            code=$(gh api -X POST "repos/$FORK/merge-upstream" \
+              -f branch="$BRANCH" --include 2>/dev/null | sed -n 's/^HTTP\/[^ ]* \([0-9]*\).*/\1/p' | tail -1)
+            echo "merge-upstream attempt $attempt: HTTP ${code:-none}"
+            [ "$code" = "200" ] && break
+            # 409 means this run lost a race with a concurrent push; retry.
+            [ "$code" = "409" ] || break
+            sleep 15
+          done
+          test "$code" = "200" || { echo "::error::merge-upstream returned ${code:-no response}"; exit 1; }
+
+      - name: Check the patch survived
+        run: |
+          ours=$(gh api "repos/$FORK/contents/$STRINGS" --jq .sha)
+          theirs=$(gh api "repos/$UPSTREAM/contents/$STRINGS" --jq .sha)
+          constants=$(gh api "repos/$FORK/contents/$CONSTANTS" --jq .sha)
+          upstream_constants=$(gh api "repos/$UPSTREAM/contents/$CONSTANTS" --jq .sha)
+          if [ "$ours" = "$theirs" ] || [ "$constants" = "$upstream_constants" ]; then
+            echo "::error::The merge took upstream's $STRINGS / $CONSTANTS; the rebrand would be lost."
+            exit 1
+          fi
+          app_id=$(gh api "repos/$FORK/contents/android/app/build.gradle.kts" --jq .content \
+            | base64 -d | sed -n 's/^ *_*applicationId = "\(.*\)"/\1/p')
+          if [ "$app_id" != "$APP_ID" ]; then
+            echo "::error::applicationId is '$app_id', expected $APP_ID"
+            exit 1
+          fi
+          echo "patch intact, applicationId $app_id"
+
+      - name: Resolve the newest released version
+        id: current
+        run: |
+          latest=$(gh api --paginate "repos/$FORK/releases?per_page=100" \
+            --jq '.[].tag_name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || true)
+          current=$(printf '%s\n' "$latest" | sed '/^$/d' | sort -V | tail -1)
+          {
+            echo "current=${current:-none}"
+            echo "latest<<EOF"
+            printf '%s\n' "$latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve the upstream and target versions
+        id: target
+        run: |
+          head=$(gh api "repos/$FORK/commits/$BRANCH" --jq .sha)
+          pubspec=$(gh api "repos/$FORK/contents/pubspec.yaml?ref=$BRANCH" --jq .content | base64 -d)
+          base=$(sed -n 's/^version: \([0-9]*\.[0-9]*\.[0-9]*\)+.*/\1/p' <<< "$pubspec")
+          test -n "$base" || { echo "::error::no version in pubspec.yaml"; exit 1; }
+          # A release counts only when it carries this base's suffix, either the
+          # stable one (v0.9.6) or ours (v0.9.6-mihomo.N).
+          has_release=$(awk -v base="$base" -v suf="$TAG_SUFFIX" \
+            '$0 == "v" base || $0 ~ ("^v?" base "-" suf "\\.[0-9]+")' <<< "$latest")
+          tag=""
+          if [ "$MODE" = "never" ]; then
+            tag=""
+          elif [ "$MODE" = "always" ]; then
+            tag="v${base}-${TAG_SUFFIX}.1"
+          elif [ -z "$has_release" ]; then
+            tag="v${base}-${TAG_SUFFIX}.1"
+          else
+            # Rebuild only when upstream rebuilt the same base, i.e. its
+            # pubspec's +N moved past what our release was built from.
+            ours=$(printf '%s\n' "$has_release" | sort -V | tail -1)
+            built=$(gh api "repos/$FORK/releases/tags/$ours" --jq '.body' \
+              | sed -n 's/.*pubspec `\([0-9]\{6\}\)`.*/\1/p')
+            theirs=$(printf '%s\n' "$pubspec" | sed -n 's/^version: [0-9.]*+\([0-9]*\)$/\1/p')
+            if [ -n "$built" ] && [ -n "$theirs" ] && [ "$theirs" -gt "$built" ]; then
+              tag="v${base}-${TAG_SUFFIX}.1"
+            fi
+          fi
+          if [ -n "$tag" ]; then
+            # Same base released before (or rebuilt upstream): take the next N.
+            n=$(printf '%s\n' "$latest" | sed -n "s/^v${base}-${TAG_SUFFIX}\.\([0-9]\{1,\}\)$/\1/p" | sort -n | tail -1)
+            n=${n:-0}
+            while gh api "repos/$FORK/git/ref/tags/v${base}-${TAG_SUFFIX}.$((n+1))" >/dev/null 2>&1; do
+              n=$((n+1))
+            done
+            tag="v${base}-${TAG_SUFFIX}.$((n+1))"
+          fi
+          {
+            echo "head=$head"
+            echo "base=$base"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "upstream base $base, current release ${current:-none}, target ${tag:-none}"
+
+      - name: Create the release tag
+        if: steps.target.outputs.tag != '' && env.MODE != 'never'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          HEAD_SHA: ${{ steps.target.outputs.head }}
+        run: |
+          if gh api "repos/$FORK/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "::warning::$TAG already exists, nothing to release"
+            exit 0
+          fi
+          gh api -X POST "repos/$FORK/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$HEAD_SHA" >/dev/null
+          echo "tagged $TAG at $HEAD_SHA"
+          # release-android reads the tag from its inputs; a tag push alone
+          # names no input, so dispatch it explicitly with the same tag.
+          gh workflow run release-android.yaml -R "$FORK" --ref "$TAG" \
+            -f tag="$TAG" 2>/dev/null \
+            || echo "::notice::Could not dispatch release-android; its push trigger will pick the tag up."
+
+      - name: Summary
+        run: |
+          {
+            echo "### Upstream sync"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| fork \`$BRANCH\` head | \`${{ steps.target.outputs.head }}\` |"
+            echo "| upstream version | \`${{ steps.target.outputs.base }}\` |"
+            echo "| previous release | \`${{ steps.current.outputs.current }}\` |"
+            echo "| tag created | \`${{ steps.target.outputs.tag || 'none' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open an issue when the sync fails
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = 'Upstream sync failed';
+            const { data: open } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: 'open', labels: 'sync',
+            });
+            if (open.length > 0) return;
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.create({
+              owner: context.repo.owner, repo: context.repo.repo,
+              title, labels: ['sync'],
+              body: [
+                `[Run ${context.runId}](${run}) could not merge \`${process.env.UPSTREAM}\`.`,
+                '',
+                'Most likely the applicationId patch collided with an upstream change.',
+                'Resolve by hand:',
+                '',
+                '```',
+                'git fetch upstream && git merge upstream/main',
+                `# keep applicationId = ${process.env.APP_ID} in android/app/build.gradle.kts`,
+                'git push',
+                '```',
+              ].join('\n'),
+            });
