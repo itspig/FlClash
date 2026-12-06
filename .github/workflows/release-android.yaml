@@ -78,6 +78,11 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
+      - name: Record the upstream version
+        run: |
+          sed -n 's/^version: //p' pubspec.yaml > .upstream-version
+          echo "upstream pubspec $(cat .upstream-version)"
+
       - name: Apply the tag's version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -159,7 +164,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           # Sync Upstream reads these back to tell a rebuild from a re-release.
-          pubspec=$(sed -n 's/^version: //p' pubspec.yaml)
+          pubspec=$(cat .upstream-version)
           sed -i \
             -e "s|@PUBSPEC@|$pubspec|" \
             -e "s|@PUBSPEC_BUILD@|${pubspec#*+}|" \
