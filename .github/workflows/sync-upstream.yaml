@@ -80,6 +80,20 @@ jobs:
           fi
           echo "patch intact, applicationId $app_id"
 
+      - name: Drop tags that never got a release
+        run: |
+          # A tag whose release-android run died leaves an unused N behind and
+          # makes the next run look like it already released that build.
+          refundable=$(gh api --paginate "repos/$FORK/tags?per_page=100" --jq '.[].name' \
+            | grep -E "^v[0-9]+\.[0-9]+\.[0-9]+-${TAG_SUFFIX}\.[0-9]+$" || true)
+          released=$(gh api --paginate "repos/$FORK/releases?per_page=100" --jq '.[].tag_name' || true)
+          for tag in $refundable; do
+            if ! printf '%s\n' "$released" | grep -qx "$tag"; then
+              echo "dropping unreleased tag $tag"
+              gh api -X DELETE "repos/$FORK/git/refs/tags/$tag" || true
+            fi
+          done
+
       - name: Resolve the newest released version
         id: current
         run: |
