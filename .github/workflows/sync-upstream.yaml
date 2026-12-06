@@ -110,7 +110,11 @@ jobs:
 
       - name: Resolve the upstream and target versions
         id: target
+        env:
+          RELEASED: ${{ steps.current.outputs.latest }}
         run: |
+          # `latest` below is the previous step's output, not a leftover shell var.
+          latest="$RELEASED"
           head=$(gh api "repos/$FORK/commits/$BRANCH" --jq .sha)
           pubspec=$(gh api "repos/$FORK/contents/pubspec.yaml?ref=$BRANCH" --jq .content | base64 -d)
           base=$(sed -n 's/^version: \([0-9]*\.[0-9]*\.[0-9]*\)+.*/\1/p' <<< "$pubspec")
