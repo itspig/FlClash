@@ -131,7 +131,7 @@ jobs:
               "v$base") others=$((others + 1)) ;;
             esac
           done <<< "$latest"
-          echo "base=$base upstream+$theirs ours=${ours:-none} other_releases=$others"
+          echo "base=[$base] upstream+[$theirs] latest=[$(printf '%s' "$latest" | tr '\n' '|')] ours=${ours:-none} other_releases=$others"
 
           tag=""
           case "$MODE" in
