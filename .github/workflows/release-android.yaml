@@ -139,7 +139,12 @@ jobs:
       - name: Package arm64 and armv7
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: dart tool/package.dart android --arch arm64 --arch armv7 --env stable -v
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          # --tag is what the app's updater reads back as its own version;
+          # without it a -mihomo.N build ranks below the plain X.Y.Z.
+          dart tool/package.dart android --arch arm64 --arch armv7 --env stable \
+            --tag "$RELEASE_TAG" -v
 
       - name: Collect APKs
         run: |
@@ -179,5 +184,7 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: 'Mihomo ${{ inputs.tag || github.ref_name }}'
           body_path: .github/release_body.md
-          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
-          make_latest: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+          # GitHub's /releases/latest only names non-prerelease releases, and
+          # the app's stable channel reads that endpoint.
+          prerelease: false
+          make_latest: true
