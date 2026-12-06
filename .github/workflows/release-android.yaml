@@ -1,0 +1,175 @@
+name: Release Android
+
+# Fork-only Android release pipeline. Builds arm64 + armv7 APKs with the
+# applicationId from the APP_ID variable, signs them with the KEYSTORE secret,
+# and publishes them to a GitHub Release of this repository when the ref is a
+# push tag. The upstream build.yaml is left untouched.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to release (default: a vX.Y.Z tag on the dispatched ref)'
+        required: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: '3.50.1'
+  GO_VERSION: '1.27.1'
+  NDK_VERSION: r28c
+
+jobs:
+  release:
+    name: Build APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Point submodule remotes at HTTPS
+        # .gitmodules uses git@github.com: URLs, which have no SSH key in CI.
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
+
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Apply the tag's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-pre\.[0-9]+(\+[0-9]+)?)?$ ]]; then
+            echo "::error::$TAG is neither vX.Y.Z nor vX.Y.Z-pre.N[+M]"
+            exit 1
+          fi
+          name="${BASH_REMATCH[1]}"
+          committed="$(sed -n 's/^version: .*+\([0-9]*\)$/\1/p' pubspec.yaml)"
+          build="$(date -u +%Y%m%d%H)"
+          if ((build <= ${committed:-0})); then build=$((committed + 1)); fi
+          sed -i "s/^version: .*/version: $name+$build/" pubspec.yaml
+          echo "building $name+$build"
+
+      - name: Setup Android signing
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE" || { echo "::error::KEYSTORE secret is not set"; exit 1; }
+          echo "$KEYSTORE" | base64 --decode > android/app/keystore.jks
+          {
+            echo "keyAlias=$KEY_ALIAS"
+            echo "storePassword=$STORE_PASSWORD"
+            echo "keyPassword=$KEY_PASSWORD"
+          } >> android/local.properties
+
+      - name: Verify applicationId
+        env:
+          APP_ID: ${{ vars.APP_ID }}
+        run: |
+          grep -q "applicationId = \"${APP_ID}\"" android/app/build.gradle.kts \
+            || { echo "::error::build.gradle.kts applicationId is not $APP_ID"; exit 1; }
+          echo "applicationId $APP_ID"
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          if [ -s "$bundle" ]; then exit 0; fi
+          curl -fsSL --retry 3 -o "$bundle" https://curl.se/ca/cacert-2026-09-25.pem
+
+      - name: Install dependencies
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Package arm64 and armv7
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: dart tool/package.dart android --arch arm64 --arch armv7 --env stable -v
+
+      - name: Collect APKs
+        run: |
+          mkdir -p out
+          cp dist/*-android-arm64.apk out/mihomo-${{ github.ref_name }}-arm64.apk
+          cp dist/*-android-armv7.apk out/mihomo-${{ github.ref_name }}-armv7.apk
+          cd out && sha256sum *.apk > SHA256SUMS && cat SHA256SUMS
+
+      - name: Show signing certificate
+        run: |
+          apk=$(ls out/mihomo-*-arm64.apk)
+          keytool -printcert -jarfile "$apk" | grep -E 'Owner|SHA256|Signature algorithm' || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-apk-${{ github.ref_name }}
+          path: out/
+          overwrite: true
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: 'Mihomo ${{ inputs.tag || github.ref_name }}'
+          body: |
+            Android build with `applicationId = me.pi9.mihomo`.
+
+            Derived from FlClash ${{ inputs.tag || github.ref_name }} (GPL-3.0).
+            Signed with a personal keystore, so it neither upgrades nor conflicts
+            with the upstream `com.follow.clash` package.
+
+            | file | ABI |
+            | --- | --- |
+            | `mihomo-...-arm64.apk` | arm64-v8a (most phones) |
+            | `mihomo-...-armv7.apk` | armeabi-v7a |
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+          make_latest: ${{ !contains(inputs.tag || github.ref_name, '-') }}
